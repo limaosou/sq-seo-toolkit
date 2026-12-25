@@ -4,7 +4,7 @@ Tags: seo, sitemap, llms.txt, json-ld, geo, baidu, indexnow, 中文
 Requires at least: 5.0
 Tested up to: 6.7
 Requires PHP: 7.0
-Stable tag: 2.3.8
+Stable tag: 2.4.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,7 +15,7 @@ License URI: https://www.gnu.org/licenses/gpl-2.0.html
 https://github.com/limaosou/sq-seo-toolkit
 
 使用说明、更新日志见仓库 README；安装包在 Releases 页面下载：
-https://github.com/limaosou/sq-seo-toolkit/releases/tag/v2.3.8
+https://github.com/limaosou/sq-seo-toolkit/releases/tag/v2.4.0
 
 == 外部服务说明 ==
 
@@ -57,7 +57,7 @@ https://github.com/limaosou/sq-seo-toolkit/releases/tag/v2.3.8
 
 == 安装 ==
 
-1. 后台 → 插件 → 安装插件 → 上传插件 → 选择 sanqi-seo-2.3.8.zip → 现在安装 → 启用
+1. 后台 → 插件 → 安装插件 → 上传插件 → 选择 sanqi-seo-2.4.0.zip → 现在安装 → 启用
 2. 左侧菜单出现「SQ SEO」→ 进入填写设置 → 保存
 3. 若站点装了页面缓存插件或 CDN，清一次缓存后前台 Ctrl+F5 硬刷新验证
 
@@ -74,6 +74,14 @@ https://github.com/limaosou/sq-seo-toolkit/releases/tag/v2.3.8
 * 已有其它 SEO 插件（Yoast / Rank Math / SEO合集）时请只启用其中一个，避免重复输出 meta 与结构化数据。
 
 == Changelog ==
+
+= 2.4.0 =
+* 全量适配自定义文章类型（CPT，如影视库 movie、产品等）与自定义分类法（Custom Taxonomy）：TDK、OG/Twitter 卡片、JSON-LD、/sitemap.xml、/llms.txt、/llms-full.txt、HTML 地图、百度/神马/IndexNow 推送、编辑页 SQ SEO 面板、内容体检、列表 SEO 状态列全链路支持
+* 修复内页 JSON-LD 中 WebSite.publisher 引用 #organization 悬空的问题：全站统一输出 Organization（含 logo），WebSite.description 留空时自动回退首页描述
+* 分类与自定义分类法归档页新增 CollectionPage 结构化数据、层级 BreadcrumbList 与 <link rel="canonical">（含分页），避免归档页缺少规范网址
+* 影视类 CPT（movie 或含影视元数据）自动输出 Movie / TVSeries 结构化数据（含导演、演员、类型、地区、上映日期、海报与评分摘要），增强 SEO 与 GEO（AI 搜索引擎）实体理解
+* 优化：薄页 noindex 优先接入 WordPress 原生 wp_robots 过滤器，消除与核心 max-image-preview 标签重复输出两份 meta robots 的问题
+* 修复：/sitemap.xml 与 /llms.txt 路由拦截优先级调整至 init 99，确保所有主题/插件注册的自定义类型与自定义分类法均可被完整收录
 
 = 2.3.8 =
 * FAQ 前台区块 UI 重设计：淡蓝渐变卡片容器、渐变竖条标题组、手风琴展开交互（原生 details 零 JS）、Q 字徽标、箭头旋转动画

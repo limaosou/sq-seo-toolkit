@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| 版本 | **2.3.8** |
+| 版本 | **2.4.0** |
 | 环境要求 | WordPress 5.0+ / PHP 7.0+（测试至 WordPress 6.7） |
 | 许可证 | GPL-2.0-or-later（见 [LICENSE](LICENSE)，插件包内附 `license.txt`） |
 | 作者 | 狸猫 · <https://www.qinghuali.com/> |
@@ -12,7 +12,7 @@
 
 ## 下载与安装
 
-到 [Releases · v2.3.8](https://github.com/limaosou/sq-seo-toolkit/releases/tag/v2.3.8) 下载 **`sanqi-seo-2.3.8.zip` 附件**，然后：
+到 [Releases · v2.4.0](https://github.com/limaosou/sq-seo-toolkit/releases/tag/v2.4.0) 下载 **`sanqi-seo-2.4.0.zip` 附件**，然后：
 
 1. WordPress 后台 → 插件 → 安装插件 → 上传插件 → 选择该 zip → 现在安装 → 启用；
 2. 左侧菜单出现「SQ SEO」，逐页填写设置并保存；
@@ -20,15 +20,15 @@
 
 也可以把本仓库的 `sanqi-seo/` 目录整包上传到 `wp-content/plugins/`。**目录名请保持 `sanqi-seo`**：旧版覆盖升级时，设置项 `sqseo_options` 与文本域 `sanqi-seo` 才能无缝保留。
 
-> 请下载 Release 附件，不要用 GitHub 自动生成的 "Source code (zip)"：后者顶层目录是 `sq-seo-toolkit-2.3.8/`，装上后插件目录名会随版本变化；Release 附件的 zip 固定为 `sanqi-seo/`，兼容性最好。
+> 请下载 Release 附件，不要用 GitHub 自动生成的 "Source code (zip)"：后者顶层目录是 `sq-seo-toolkit-2.4.0/`，装上后插件目录名会随版本变化；Release 附件的 zip 固定为 `sanqi-seo/`，兼容性最好。
 
 ## 功能
 
 **基础输出**
 
-- TDK 管理：首页标题 / 关键词、分类标题模板（支持 `{分类名}` `{站名}`）、文章自定义标题 / 关键词 / 描述
-- OG / Twitter 社交卡片：微信、微博、Twitter 分享出图文卡片
-- JSON-LD 结构化数据：WebSite + Organization + Article + BreadcrumbList
+- TDK 管理：首页标题 / 关键词、分类与自定义分类法标题模板（支持 `{分类名}` `{站名}`）、文章及自定义内容（CPT）自定义标题 / 关键词 / 描述与归档页 `canonical`
+- OG / Twitter 社交卡片：微信、微博、Twitter 分享出图文卡片（全面支持自定义文章类型与自定义分类法）
+- JSON-LD 结构化数据：WebSite + Organization（全站闭合）+ CollectionPage + Article / Movie / TVSeries + BreadcrumbList
 - 文章编辑框 SEO 字段、文章列表「SEO」状态列、薄页 noindex（标签 / 作者 / 搜索 / 日期）
 - FAQ 问答区块：文章末尾可见问答 + FAQPage 结构化数据
 
@@ -76,7 +76,7 @@
 - 启用前请停用其他 SEO 插件（Yoast / Rank Math / SEO合集等），**同屏只跑一个**，避免重复输出 meta 与结构化数据。
 - 「接管 description」默认关闭：若主题已在输出 description，保持关闭即可。
 - robots.txt 的 AI 放行仅在站点根目录没有物理 `robots.txt` 文件时生效（WordPress 动态生成模式）。
-- 本仓库为对外发布版（作者「狸猫」、v2.3.8、目录 `sanqi-seo/`）；另有 WordPress.org 提审版使用 slug `sq-seo-toolkit`、版本 1.0.0。两套包设置键相同，**切勿同时启用**。
+- 本仓库为对外发布版（作者「狸猫」、v2.4.0、目录 `sanqi-seo/`）；另有 WordPress.org 提审版使用 slug `sq-seo-toolkit`、版本 1.0.0。两套包设置键相同，**切勿同时启用**。
 
 ## 卸载与升级
 

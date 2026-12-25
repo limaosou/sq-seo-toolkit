@@ -3,7 +3,7 @@
  * Plugin Name: 站优
  * Plugin URI:  https://github.com/limaosou/sq-seo-toolkit
  * Description: 轻量全功能 SEO 工具箱：TDK、Sitemap、robots.txt（AI 爬虫一键放行）、llms.txt、OG 社交卡片、JSON-LD 结构化数据、图片 ALT 补全、百度主动推送、IndexNow、301 重定向、站长平台验证码、内容体检（新鲜度+死链扫描）。无需授权，无外部请求上报。Lightweight all-in-one SEO toolkit.
- * Version:     2.3.8
+ * Version:     2.4.0
  * Author:      狸猫
  * Author URI:  https://www.qinghuali.com/
  * License:     GPL-2.0-or-later
@@ -15,7 +15,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit; // 禁止直接访问
 }
 
-define( 'SQSEO_VERSION', '2.3.8' );
+define( 'SQSEO_VERSION', '2.4.0' );
 define( 'SQSEO_URL', plugin_dir_url( __FILE__ ) );
 
 /* =========================================================
@@ -82,6 +82,251 @@ function sqseo_opts() {
 		$opts = wp_parse_args( get_option( 'sqseo_options', array() ), sqseo_defaults() );
 	}
 	return $opts;
+}
+
+/**
+ * 获取纳入 SEO 管理的公开文章类型（默认 post + 全部公开自定义文章类型，如 movie 等）。
+ * 可通过过滤器 sqseo_post_types 自行增减。
+ */
+function sqseo_public_post_types() {
+	$types = array( 'post' );
+	$cpts  = get_post_types( array( 'public' => true, '_builtin' => false ), 'names' );
+	if ( is_array( $cpts ) ) {
+		foreach ( $cpts as $pt ) {
+			if ( ! in_array( $pt, $types, true ) ) {
+				$types[] = $pt;
+			}
+		}
+	}
+	return (array) apply_filters( 'sqseo_post_types', $types );
+}
+
+/**
+ * 获取公开分类法列表（默认 category + 公开自定义分类法）。
+ * $hierarchical_only = true 时仅返回层级分类法（如 category、movie_category）。
+ */
+function sqseo_public_taxonomies( $hierarchical_only = false ) {
+	$taxes = array( 'category' );
+	$args  = array( 'public' => true, '_builtin' => false );
+	if ( $hierarchical_only ) {
+		$args['hierarchical'] = true;
+	}
+	$custom = get_taxonomies( $args, 'names' );
+	if ( is_array( $custom ) ) {
+		foreach ( $custom as $tx ) {
+			if ( 'post_format' !== $tx && ! in_array( $tx, $taxes, true ) ) {
+				$taxes[] = $tx;
+			}
+		}
+	}
+	return (array) apply_filters( 'sqseo_taxonomies', $taxes, $hierarchical_only );
+}
+
+/** 获取全部层级分类法的分类项（category + 自定义层级分类，供 sitemap/llms/后台排除使用） */
+function sqseo_get_all_category_terms( $hide_empty = true, $exclude_ids = array() ) {
+	$taxes = sqseo_public_taxonomies( true );
+	$args  = array(
+		'taxonomy'   => $taxes,
+		'hide_empty' => (bool) $hide_empty,
+		'number'     => 500,
+	);
+	$ex = array_values( array_filter( array_map( 'intval', (array) $exclude_ids ) ) );
+	if ( ! empty( $ex ) ) {
+		$args['exclude'] = $ex;
+	}
+	$terms = get_terms( $args );
+	return ( is_array( $terms ) && ! is_wp_error( $terms ) ) ? $terms : array();
+}
+
+/** 将被排除的分类 term_id 转为兼容多分类法的 tax_query 条件 */
+function sqseo_excluded_tax_query( $excluded_ids ) {
+	$ids = array_values( array_filter( array_map( 'intval', (array) $excluded_ids ) ) );
+	if ( empty( $ids ) ) {
+		return array();
+	}
+	$by_tax = array();
+	foreach ( $ids as $tid ) {
+		$t = get_term( $tid );
+		if ( $t instanceof WP_Term && ! empty( $t->taxonomy ) ) {
+			$by_tax[ $t->taxonomy ][] = (int) $t->term_id;
+		}
+	}
+	if ( empty( $by_tax ) ) {
+		return array();
+	}
+	$tq = array( 'relation' => 'AND' );
+	foreach ( $by_tax as $tax => $tids ) {
+		$tq[] = array(
+			'taxonomy' => $tax,
+			'field'    => 'term_id',
+			'terms'    => $tids,
+			'operator' => 'NOT IN',
+		);
+	}
+	return $tq;
+}
+
+/** 安全获取分类/自定义分类法链接 */
+function sqseo_get_term_url( $term ) {
+	if ( ! ( $term instanceof WP_Term ) ) {
+		return '';
+	}
+	$u = get_term_link( $term );
+	return is_wp_error( $u ) ? '' : (string) $u;
+}
+
+/** 获取文章/自定义内容的主分类项（post 取首个 category；CPT 优先取其层级自定义分类） */
+function sqseo_get_primary_term( $post_id ) {
+	$pt = get_post_type( $post_id );
+	if ( 'post' === $pt ) {
+		$cats = get_the_category( $post_id );
+		return ( ! empty( $cats ) && ! is_wp_error( $cats ) ) ? $cats[0] : null;
+	}
+	$obj_taxes = get_object_taxonomies( $pt, 'objects' );
+	if ( empty( $obj_taxes ) ) {
+		return null;
+	}
+	$hier = array();
+	$flat = array();
+	foreach ( $obj_taxes as $tax_name => $tax_obj ) {
+		if ( empty( $tax_obj->public ) || 'post_format' === $tax_name ) {
+			continue;
+		}
+		if ( ! empty( $tax_obj->hierarchical ) ) {
+			$hier[] = $tax_name;
+		} else {
+			$flat[] = $tax_name;
+		}
+	}
+	foreach ( array_merge( $hier, $flat ) as $tax_name ) {
+		$terms = wp_get_post_terms( $post_id, $tax_name );
+		if ( ! empty( $terms ) && ! is_wp_error( $terms ) ) {
+			return $terms[0];
+		}
+	}
+	return null;
+}
+
+/** 清洗并截断摘要文本 */
+function sqseo_clean_excerpt( $text, $max_chars = 140, $ellipsis = false ) {
+	$text = wp_strip_all_tags( (string) $text );
+	$text = html_entity_decode( $text, ENT_QUOTES, 'UTF-8' );
+	$text = str_replace( array( '[…]', '[...]' ), '', $text );
+	$text = trim( (string) preg_replace( '/\s+/u', ' ', $text ) );
+	if ( '' === $text ) {
+		return '';
+	}
+	if ( function_exists( 'mb_substr' ) ) {
+		if ( mb_strlen( $text, 'UTF-8' ) > $max_chars ) {
+			$text = mb_substr( $text, 0, $max_chars, 'UTF-8' ) . ( $ellipsis ? '…' : '' );
+		}
+	} elseif ( strlen( $text ) > $max_chars * 2 ) {
+		$text = substr( $text, 0, $max_chars * 2 ) . ( $ellipsis ? '…' : '' );
+	}
+	return $text;
+}
+
+/** 获取站点整体描述（优先 WP 副标题，留空时回退插件首页描述） */
+function sqseo_site_description() {
+	$desc = trim( (string) get_bloginfo( 'description' ) );
+	if ( '' !== $desc ) {
+		return $desc;
+	}
+	$o = sqseo_opts();
+	return trim( (string) $o['home_desc'] );
+}
+
+/** 获取单篇内容描述（优先级：自定义描述 → AI 要点速览 → 摘要/正文） */
+function sqseo_get_post_description( $post_id, $max_chars = 140, $ellipsis = false ) {
+	$custom = trim( (string) get_post_meta( $post_id, '_sqseo_desc', true ) );
+	if ( '' !== $custom ) {
+		return sqseo_clean_excerpt( $custom, $max_chars, $ellipsis );
+	}
+	$tldr = trim( (string) get_post_meta( $post_id, '_sqseo_tldr', true ) );
+	if ( '' !== $tldr ) {
+		$tldr = str_replace( array( "\r\n", "\n" ), '；', $tldr );
+		return sqseo_clean_excerpt( $tldr, $max_chars, $ellipsis );
+	}
+	$post = get_post( $post_id );
+	if ( ! $post ) {
+		return '';
+	}
+	$raw = '' !== trim( (string) $post->post_excerpt ) ? $post->post_excerpt : $post->post_content;
+	if ( '' === trim( (string) $raw ) ) {
+		$raw = get_the_excerpt( $post );
+	}
+	return sqseo_clean_excerpt( $raw, $max_chars, $ellipsis );
+}
+
+/** 获取分类/自定义分类法描述（优先 WP 分类描述，留空时自动生成语义化描述） */
+function sqseo_get_term_description( $term, $max_chars = 140 ) {
+	if ( ! ( $term instanceof WP_Term ) ) {
+		return '';
+	}
+	$raw = sqseo_clean_excerpt( term_description( $term ), $max_chars );
+	if ( '' !== $raw ) {
+		return $raw;
+	}
+	return sqseo_clean_excerpt(
+		get_bloginfo( 'name' ) . $term->name . '频道，汇总最新' . $term->name . '内容索引与精选推荐。',
+		$max_chars
+	);
+}
+
+/** 获取文章/自定义内容主图（特色图 → 常见海报字段 → 正文首图 → 默认分享图） */
+function sqseo_get_post_image( $post_id, $default_img = '' ) {
+	$thumb = get_the_post_thumbnail_url( $post_id, 'large' );
+	if ( $thumb ) {
+		return $thumb;
+	}
+	$poster = trim( (string) get_post_meta( $post_id, '_sh_poster_url', true ) );
+	if ( '' !== $poster && preg_match( '/^https?:\/\//i', $poster ) ) {
+		return $poster;
+	}
+	$content = get_post_field( 'post_content', $post_id );
+	if ( $content && preg_match( '/<img\b[^>]*src=["\']([^"\']+)["\']/i', $content, $m ) ) {
+		return $m[1];
+	}
+	return (string) $default_img;
+}
+
+/** 获取当前列表/分类页的规范网址（支持分页） */
+function sqseo_current_archive_canonical( $base_url ) {
+	if ( '' === $base_url ) {
+		return '';
+	}
+	$paged = max( 1, (int) get_query_var( 'paged' ), (int) get_query_var( 'page' ) );
+	if ( $paged > 1 && function_exists( 'get_pagenum_link' ) ) {
+		$paged_url = (string) get_pagenum_link( $paged );
+		if ( '' !== $paged_url ) {
+			return $paged_url;
+		}
+	}
+	return $base_url;
+}
+
+/** 按常见分隔符拆分人物名单（导演/主演）为 Schema.org Person 数组 */
+function sqseo_split_persons( $raw, $limit = 10 ) {
+	$raw = trim( (string) $raw );
+	if ( '' === $raw ) {
+		return array();
+	}
+	$parts = preg_split( '/[\/,，、|]+/u', $raw );
+	$out   = array();
+	foreach ( (array) $parts as $name ) {
+		$name = trim( (string) $name );
+		if ( '' === $name ) {
+			continue;
+		}
+		$out[] = array(
+			'@type' => 'Person',
+			'name'  => $name,
+		);
+		if ( count( $out ) >= $limit ) {
+			break;
+		}
+	}
+	return $out;
 }
 
 /* =========================================================
@@ -543,7 +788,7 @@ function sqseo_page_sitemap() {
 			<th scope="row">排除分类</th>
 			<td>
 				<?php
-				$all_cats = get_categories( array( 'hide_empty' => false ) );
+				$all_cats = sqseo_get_all_category_terms( false );
 				if ( $all_cats ) :
 					?>
 					<div class="sqseo-chip-row">
@@ -779,14 +1024,18 @@ function sqseo_filter_title( $title ) {
 		if ( '' !== $o['home_title'] ) {
 			return $o['home_title'];
 		}
-	} elseif ( is_singular( 'post' ) ) {
-		// 优先使用文章编辑框里填的自定义标题
+	} elseif ( is_singular( sqseo_public_post_types() ) ) {
+		// 优先使用编辑框里填的自定义标题
 		$custom_title = get_post_meta( get_the_ID(), '_sqseo_title', true );
 		if ( '' !== $custom_title ) {
 			return $custom_title;
 		}
-	} elseif ( is_category() ) {
-		if ( '' !== $o['cat_title_tpl'] ) {
+	} elseif ( is_category() || is_tax() ) {
+		// 带动态多维筛选参数时保留主题细粒度标题，纯分类/自定义分类法页套用分类模板
+		$has_subfilter = ( isset( $_GET['mtype'] ) && '' !== $_GET['mtype'] )
+			|| ( isset( $_GET['myear'] ) && '' !== $_GET['myear'] )
+			|| ( isset( $_GET['mregion'] ) && '' !== $_GET['mregion'] );
+		if ( ! $has_subfilter && '' !== $o['cat_title_tpl'] ) {
 			$cat = get_queried_object();
 			if ( $cat instanceof WP_Term ) {
 				return strtr( $o['cat_title_tpl'], array(
@@ -799,39 +1048,35 @@ function sqseo_filter_title( $title ) {
 	return $title;
 }
 
-/** keywords / description 输出 */
+/** keywords / description / 归档页 canonical 输出 */
 add_action( 'wp_head', 'sqseo_head_meta', 1 );
 function sqseo_head_meta() {
-	$o = sqseo_opts();
-	$keywords = '';
-	$desc     = '';
+	$o         = sqseo_opts();
+	$keywords  = '';
+	$desc      = '';
+	$canonical = '';
 
 	if ( is_front_page() || is_home() ) {
-		$keywords = $o['home_keywords'];
-		$desc     = $o['takeover_desc'] ? $o['home_desc'] : '';
-	} elseif ( is_category() ) {
+		$keywords  = $o['home_keywords'];
+		$desc      = $o['takeover_desc'] ? sqseo_site_description() : '';
+		$canonical = sqseo_current_archive_canonical( home_url( '/' ) );
+	} elseif ( is_category() || is_tax() ) {
 		$cat = get_queried_object();
-		if ( $cat instanceof WP_Term && '' !== $o['cat_keywords'] ) {
-			$keywords = str_replace( '{分类名}', $cat->name, $o['cat_keywords'] );
-		}
-	} elseif ( is_singular( 'post' ) ) {
-		$custom_desc = get_post_meta( get_the_ID(), '_sqseo_desc', true );
-		if ( $o['takeover_desc'] ) {
-			if ( '' !== $custom_desc ) {
-				// 编辑框自定义描述优先
-				$desc = $custom_desc;
-			} else {
-				$desc = wp_strip_all_tags( get_the_excerpt() );
-				if ( function_exists( 'mb_substr' ) && mb_strlen( $desc, 'UTF-8' ) > 140 ) {
-					$desc = mb_substr( $desc, 0, 140, 'UTF-8' );
-				} elseif ( strlen( $desc ) > 280 ) {
-					$desc = function_exists( 'mb_strcut' ) ? mb_strcut( $desc, 0, 280, 'UTF-8' ) : substr( $desc, 0, 280 );
-				}
+		if ( $cat instanceof WP_Term ) {
+			if ( '' !== $o['cat_keywords'] ) {
+				$keywords = str_replace( '{分类名}', $cat->name, $o['cat_keywords'] );
 			}
+			if ( $o['takeover_desc'] ) {
+				$desc = sqseo_get_term_description( $cat, 140 );
+			}
+			$canonical = sqseo_current_archive_canonical( sqseo_get_term_url( $cat ) );
 		}
-		// keywords：v2.3.6 起文章页不再输出。部分主题会自带文章页 keywords，
-		// 插件再输出会造成同页两份 keywords；且 keywords 标签 Google/百度均已忽略，
-		// 去重零损失。文章页 description 照常输出（主题通常未输出 name=description，缺它不行）。
+	} elseif ( is_singular( sqseo_public_post_types() ) ) {
+		if ( $o['takeover_desc'] ) {
+			$desc = sqseo_get_post_description( get_the_ID(), 140 );
+		}
+		// keywords：v2.3.6 起内容页不再输出（Google/百度已忽略且易与主题重复）。
+		// canonical：WP 核心 rel_canonical() 已在单页输出，此处不重复。
 		$keywords = '';
 	}
 
@@ -840,6 +1085,9 @@ function sqseo_head_meta() {
 	}
 	if ( '' !== $desc ) {
 		echo '<meta name="description" content="' . esc_attr( $desc ) . '">' . "\n";
+	}
+	if ( '' !== $canonical ) {
+		echo '<link rel="canonical" href="' . esc_url( $canonical ) . '">' . "\n";
 	}
 }
 
@@ -854,38 +1102,44 @@ function sqseo_head_og() {
 		return;
 	}
 
-	$url      = home_url( '/' );
-	$type     = 'website';
-	$title    = get_bloginfo( 'name' );
-	$desc     = get_bloginfo( 'description' );
-	$image    = $o['og_default_img'];
+	$url   = home_url( '/' );
+	$type  = 'website';
+	$title = get_bloginfo( 'name' );
+	$desc  = sqseo_site_description();
+	$image = $o['og_default_img'];
 
-	if ( is_singular( 'post' ) ) {
-		$type  = 'article';
-		$title = get_the_title();
-		$url   = get_permalink();
-		$desc  = wp_strip_all_tags( get_the_excerpt() );
-		if ( function_exists( 'mb_substr' ) && mb_strlen( $desc, 'UTF-8' ) > 120 ) {
-			$desc = mb_substr( $desc, 0, 120, 'UTF-8' ) . '…';
-		}
-		$thumb = get_the_post_thumbnail_url( null, 'large' );
-		if ( $thumb ) {
-			$image = $thumb;
-		} else {
-			// 兜底：正文第一张图
-			$content = get_post_field( 'post_content' );
-			if ( $content && preg_match( '/<img\b[^>]*src=["\']([^"\']+)["\']/i', $content, $m ) ) {
-				$image = $m[1];
+	if ( is_singular( sqseo_public_post_types() ) ) {
+		$pid          = get_the_ID();
+		$custom_title = trim( (string) get_post_meta( $pid, '_sqseo_title', true ) );
+		$type         = 'article';
+		$title        = '' !== $custom_title ? $custom_title : get_the_title( $pid );
+		$url          = get_permalink( $pid );
+		$desc         = sqseo_get_post_description( $pid, 120, true );
+		$image        = sqseo_get_post_image( $pid, $o['og_default_img'] );
+	} elseif ( is_category() || is_tax() ) {
+		$cat = get_queried_object();
+		if ( $cat instanceof WP_Term ) {
+			$title = '' !== $o['cat_title_tpl']
+				? strtr( $o['cat_title_tpl'], array( '{分类名}' => $cat->name, '{站名}' => get_bloginfo( 'name' ) ) )
+				: $cat->name . ' - ' . get_bloginfo( 'name' );
+			$term_url = sqseo_get_term_url( $cat );
+			if ( '' !== $term_url ) {
+				$url = sqseo_current_archive_canonical( $term_url );
 			}
+			$desc = sqseo_get_term_description( $cat, 120 );
 		}
-	} elseif ( is_category() ) {
-		$cat   = get_queried_object();
-		$title = single_cat_title( '', false ) . ' - ' . get_bloginfo( 'name' );
-		$url   = get_category_link( $cat );
 	} elseif ( is_front_page() || is_home() ) {
 		if ( '' !== $o['home_title'] ) {
 			$title = $o['home_title'];
 		}
+		$url = sqseo_current_archive_canonical( home_url( '/' ) );
+	} elseif ( is_singular() ) {
+		// 静态单页（page 等）
+		$pid   = get_the_ID();
+		$title = get_the_title( $pid ) . ' - ' . get_bloginfo( 'name' );
+		$url   = get_permalink( $pid );
+		$desc  = sqseo_get_post_description( $pid, 120, true );
+		$image = sqseo_get_post_image( $pid, $o['og_default_img'] );
 	}
 
 	// 注：即使没有图片也输出基本卡片（og:title/og:url 仍有价值），仅跳过图片标签
@@ -902,6 +1156,9 @@ function sqseo_head_og() {
 	}
 	echo '<meta name="twitter:card" content="summary_large_image">' . "\n";
 	echo '<meta name="twitter:title" content="' . esc_attr( $title ) . '">' . "\n";
+	if ( '' !== $desc ) {
+		echo '<meta name="twitter:description" content="' . esc_attr( $desc ) . '">' . "\n";
+	}
 	if ( '' !== $image ) {
 		echo '<meta name="twitter:image" content="' . esc_url( $image ) . '">' . "\n";
 	}
@@ -918,89 +1175,215 @@ function sqseo_head_jsonld() {
 		return;
 	}
 
-	$brand  = '' !== $o['org_name'] ? $o['org_name'] : get_bloginfo( 'name' );
-	$home   = home_url( '/' );
-	$graph  = array();
+	$brand     = '' !== $o['org_name'] ? $o['org_name'] : get_bloginfo( 'name' );
+	$home      = home_url( '/' );
+	$site_desc = sqseo_site_description();
+	$lang      = get_bloginfo( 'language' );
+	$graph     = array();
+
+	// Organization（全站输出，避免内页 WebSite.publisher 引用悬空 @id）
+	$org = array(
+		'@type' => 'Organization',
+		'@id'   => $home . '#organization',
+		'name'  => $brand,
+		'url'   => $home,
+	);
+	$logo = function_exists( 'get_site_icon_url' ) ? get_site_icon_url( 512 ) : '';
+	if ( ! $logo && '' !== $o['og_default_img'] ) {
+		$logo = $o['og_default_img'];
+	}
+	if ( $logo ) {
+		$org['logo'] = $logo;
+	}
+	$graph[] = $org;
 
 	// WebSite（全站）
-	$graph[] = array(
-		'@type'           => 'WebSite',
-		'@id'             => $home . '#website',
-		'url'             => $home,
-		'name'            => get_bloginfo( 'name' ),
-		'description'     => get_bloginfo( 'description' ),
-		'inLanguage'      => get_bloginfo( 'language' ),
-		'publisher'       => array( '@id' => $home . '#organization' ),
+	$website = array(
+		'@type'      => 'WebSite',
+		'@id'        => $home . '#website',
+		'url'        => $home,
+		'name'       => get_bloginfo( 'name' ),
+		'inLanguage' => $lang,
+		'publisher'  => array( '@id' => $home . '#organization' ),
 	);
-
-	// Organization（首页）
-	if ( is_front_page() || is_home() ) {
-		$graph[] = array(
-			'@type' => 'Organization',
-			'@id'   => $home . '#organization',
-			'name'  => $brand,
-			'url'   => $home,
-		);
+	if ( '' !== $site_desc ) {
+		$website['description'] = $site_desc;
 	}
+	$graph[] = $website;
 
-	// 分类页：面包屑
-	if ( is_category() ) {
+	// 分类 / 自定义分类法归档页：CollectionPage + BreadcrumbList
+	if ( is_category() || is_tax() ) {
 		$cat = get_queried_object();
 		if ( $cat instanceof WP_Term ) {
-			$graph[] = sqseo_breadcrumb( array(
+			$term_url = sqseo_get_term_url( $cat );
+			$page_url = '' !== $term_url ? sqseo_current_archive_canonical( $term_url ) : $home;
+			$bc_id    = $page_url . '#breadcrumb';
+
+			$crumb = array(
 				array( 'name' => get_bloginfo( 'name' ), 'url' => $home ),
-				array( 'name' => $cat->name, 'url' => get_category_link( $cat ) ),
-			) );
+			);
+			// 若有父级分类，按层级补全
+			if ( ! empty( $cat->parent ) ) {
+				$ancestors = array_reverse( get_ancestors( $cat->term_id, $cat->taxonomy, 'taxonomy' ) );
+				foreach ( $ancestors as $aid ) {
+					$at = get_term( $aid, $cat->taxonomy );
+					if ( $at instanceof WP_Term ) {
+						$au = sqseo_get_term_url( $at );
+						if ( '' !== $au ) {
+							$crumb[] = array( 'name' => $at->name, 'url' => $au );
+						}
+					}
+				}
+			}
+			$crumb[] = array( 'name' => $cat->name, 'url' => $page_url );
+
+			$col_title = '' !== $o['cat_title_tpl']
+				? strtr( $o['cat_title_tpl'], array( '{分类名}' => $cat->name, '{站名}' => get_bloginfo( 'name' ) ) )
+				: $cat->name . ' - ' . get_bloginfo( 'name' );
+
+			$graph[] = array(
+				'@type'       => 'CollectionPage',
+				'@id'         => $page_url . '#webpage',
+				'url'         => $page_url,
+				'name'        => $col_title,
+				'description' => sqseo_get_term_description( $cat, 140 ),
+				'isPartOf'    => array( '@id' => $home . '#website' ),
+				'breadcrumb'  => array( '@id' => $bc_id ),
+				'inLanguage'  => $lang,
+			);
+			$graph[] = sqseo_breadcrumb( $crumb, $bc_id );
 		}
 	}
 
-	// 文章页：Article + 面包屑
-	if ( is_singular( 'post' ) ) {
-		$pid   = get_the_ID();
-		$img   = get_the_post_thumbnail_url( $pid, 'large' );
-		if ( ! $img && '' !== $o['og_default_img'] ) {
-			$img = $o['og_default_img'];
-		}
-		$art = array(
-			'@type'            => 'Article',
-			'@id'              => get_permalink() . '#article',
-			'headline'         => get_the_title(),
-			'url'              => get_permalink(),
-			'datePublished'    => get_the_date( 'c' ),
-			'dateModified'     => get_the_modified_date( 'c' ),
-			'inLanguage'       => get_bloginfo( 'language' ),
-			'author'           => array(
-				'@type' => 'Person',
-				'name'  => get_the_author(),
-			),
-			'publisher'        => array( '@id' => $home . '#organization' ),
-			'mainEntityOfPage' => get_permalink(),
-		);
-		if ( $img ) {
-			$art['image'] = $img;
-		}
-		// AI 摘要：作为 Article 描述 + speakable（AI 搜索引用时可直接朗读/摘取要点）
-		$tldr = trim( (string) get_post_meta( $pid, '_sqseo_tldr', true ) );
-		if ( '' !== $tldr ) {
-			$art['description'] = str_replace( array( "\r\n", "\n" ), '；', $tldr );
-			$art['speakable']   = array(
-				'@type'       => 'SpeakableSpecification',
-				'cssSelector' => array( '.sqseo-tldr' ),
-			);
-		}
+	// 单篇内容页（支持 post + 全部公开 CPT，如 movie）：Movie/TVSeries 或 Article + 面包屑 + FAQPage
+	if ( is_singular( sqseo_public_post_types() ) ) {
+		$pid       = get_the_ID();
+		$pt        = get_post_type( $pid );
+		$permalink = get_permalink( $pid );
+		$img       = sqseo_get_post_image( $pid, $o['og_default_img'] );
+		$term      = sqseo_get_primary_term( $pid );
+		$tldr      = trim( (string) get_post_meta( $pid, '_sqseo_tldr', true ) );
+		$desc      = sqseo_get_post_description( $pid, 160 );
+
 		if ( ! $o['skip_article'] ) {
-			$graph[] = $art;
+			$has_movie_meta = ( 'movie' === $pt )
+				|| '' !== (string) get_post_meta( $pid, '_sh_director', true )
+				|| '' !== (string) get_post_meta( $pid, '_sh_douban_score', true );
+
+			if ( $has_movie_meta ) {
+				$episodes   = trim( (string) get_post_meta( $pid, '_sh_episodes', true ) );
+				$term_hint  = $term ? strtolower( $term->slug . ' ' . $term->name ) : '';
+				$is_series  = ( '' !== $episodes )
+					|| ( false !== strpos( $term_hint, 'juji' ) )
+					|| ( false !== strpos( $term_hint, 'series' ) )
+					|| ( false !== strpos( $term_hint, '剧集' ) )
+					|| ( false !== strpos( $term_hint, '动漫' ) );
+				$schema_type = $is_series ? 'TVSeries' : 'Movie';
+
+				$entity = array(
+					'@type'            => $schema_type,
+					'@id'              => $permalink . '#movie',
+					'name'             => get_the_title( $pid ),
+					'url'              => $permalink,
+					'inLanguage'       => $lang,
+					'datePublished'    => get_the_date( 'c', $pid ),
+					'dateModified'     => get_the_modified_date( 'c', $pid ),
+					'publisher'        => array( '@id' => $home . '#organization' ),
+					'mainEntityOfPage' => $permalink,
+				);
+				$rel_date = trim( (string) get_post_meta( $pid, '_sh_release_date', true ) );
+				if ( preg_match( '/^\d{4}(?:-\d{2}(?:-\d{2})?)?/', $rel_date, $dm ) ) {
+					$entity['datePublished'] = $dm[0];
+				}
+				if ( $img ) {
+					$entity['image'] = $img;
+				}
+				$score = trim( (string) get_post_meta( $pid, '_sh_douban_score', true ) );
+				if ( '' !== $score && (float) $score > 0 && false === strpos( $desc, $score ) ) {
+					$desc = '豆瓣评分 ' . $score . ( '' !== $desc ? '；' . $desc : '' );
+				}
+				if ( '' !== $desc ) {
+					$entity['description'] = $desc;
+				}
+				$directors = sqseo_split_persons( get_post_meta( $pid, '_sh_director', true ), 5 );
+				if ( $directors ) {
+					$entity['director'] = count( $directors ) === 1 ? $directors[0] : $directors;
+				}
+				$actors = sqseo_split_persons( get_post_meta( $pid, '_sh_actors', true ), 10 );
+				if ( $actors ) {
+					$entity['actor'] = $actors;
+				}
+				$genres = array();
+				if ( taxonomy_exists( 'movie_type' ) ) {
+					$type_terms = wp_get_post_terms( $pid, 'movie_type', array( 'fields' => 'names' ) );
+					if ( ! empty( $type_terms ) && ! is_wp_error( $type_terms ) ) {
+						$genres = array_values( $type_terms );
+					}
+				}
+				if ( empty( $genres ) && $term ) {
+					$genres[] = $term->name;
+				}
+				if ( $genres ) {
+					$entity['genre'] = $genres;
+				}
+				$region = trim( (string) get_post_meta( $pid, '_sh_region', true ) );
+				if ( '' !== $region ) {
+					$entity['countryOfOrigin'] = array(
+						'@type' => 'Country',
+						'name'  => $region,
+					);
+				}
+				if ( '' !== $tldr ) {
+					$entity['speakable'] = array(
+						'@type'       => 'SpeakableSpecification',
+						'cssSelector' => array( '.sqseo-tldr' ),
+					);
+				}
+				$graph[] = $entity;
+			} else {
+				$art = array(
+					'@type'            => 'Article',
+					'@id'              => $permalink . '#article',
+					'headline'         => get_the_title( $pid ),
+					'url'              => $permalink,
+					'datePublished'    => get_the_date( 'c', $pid ),
+					'dateModified'     => get_the_modified_date( 'c', $pid ),
+					'inLanguage'       => $lang,
+					'author'           => array(
+						'@type' => 'Person',
+						'name'  => get_the_author(),
+					),
+					'publisher'        => array( '@id' => $home . '#organization' ),
+					'mainEntityOfPage' => $permalink,
+				);
+				if ( $img ) {
+					$art['image'] = $img;
+				}
+				if ( '' !== $desc ) {
+					$art['description'] = $desc;
+				}
+				// AI 摘要：作为 speakable（AI 搜索引用时可直接朗读/摘取要点）
+				if ( '' !== $tldr ) {
+					$art['speakable'] = array(
+						'@type'       => 'SpeakableSpecification',
+						'cssSelector' => array( '.sqseo-tldr' ),
+					);
+				}
+				$graph[] = $art;
+			}
 		}
 
-		$cats = get_the_category( $pid );
 		$crumb = array(
 			array( 'name' => get_bloginfo( 'name' ), 'url' => $home ),
 		);
-		if ( $cats && ! is_wp_error( $cats ) ) {
-			$crumb[] = array( 'name' => $cats[0]->name, 'url' => get_category_link( $cats[0] ) );
+		if ( $term instanceof WP_Term ) {
+			$tu = sqseo_get_term_url( $term );
+			if ( '' !== $tu ) {
+				$crumb[] = array( 'name' => $term->name, 'url' => $tu );
+			}
 		}
-		$crumb[] = array( 'name' => get_the_title(), 'url' => get_permalink() );
-		$graph[] = sqseo_breadcrumb( $crumb );
+		$crumb[] = array( 'name' => get_the_title( $pid ), 'url' => $permalink );
+		$graph[] = sqseo_breadcrumb( $crumb, $permalink . '#breadcrumb' );
 
 		// FAQ 问答对（若有）→ FAQPage Schema
 		$faq_items = sqseo_parse_faq( get_post_meta( $pid, '_sqseo_faq', true ) );
@@ -1020,7 +1403,7 @@ function sqseo_head_jsonld() {
 	echo '<script type="application/ld+json">' . wp_json_encode( $data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) . '</script>' . "\n";
 }
 
-function sqseo_breadcrumb( $items ) {
+function sqseo_breadcrumb( $items, $id = '' ) {
 	$list = array();
 	$pos  = 1;
 	foreach ( $items as $it ) {
@@ -1031,10 +1414,14 @@ function sqseo_breadcrumb( $items ) {
 			'item'     => $it['url'],
 		);
 	}
-	return array(
+	$bc = array(
 		'@type'           => 'BreadcrumbList',
 		'itemListElement' => $list,
 	);
+	if ( '' !== $id ) {
+		$bc['@id'] = $id;
+	}
+	return $bc;
 }
 
 /* =========================================================
@@ -1060,10 +1447,10 @@ function sqseo_robots_txt( $output, $public ) {
 }
 
 /* =========================================================
- * 七、llms.txt 与 sitemap.xml 输出（init 早期拦截）
+ * 七、llms.txt 与 sitemap.xml 输出（init 晚于 CPT/分类注册后拦截）
  * ======================================================= */
 
-add_action( 'init', 'sqseo_route_files', 1 );
+add_action( 'init', 'sqseo_route_files', 99 );
 function sqseo_route_files() {
 	$o = sqseo_opts();
 	if ( empty( $_SERVER['REQUEST_URI'] ) ) {
@@ -1107,19 +1494,20 @@ function sqseo_llms_text() {
 	if ( '' !== trim( (string) $o['llms_content'] ) ) {
 		return $o['llms_content'];
 	}
-	// 自动生成基础版
-	$lines   = array();
-	$lines[] = '# ' . get_bloginfo( 'name' );
-	$lines[] = '';
-	$lines[] = '> ' . ( get_bloginfo( 'description' ) ? get_bloginfo( 'description' ) : get_bloginfo( 'name' ) . '，持续更新' );
-	$lines[] = '';
-	$lines[] = '## 核心栏目';
-	$cats = get_categories( array(
-		'hide_empty' => true,
-		'exclude'    => (array) $o['excluded_cats'],
-	) );
+	// 自动生成基础版（兼容标准分类与自定义层级分类）
+	$lines     = array();
+	$site_desc = sqseo_site_description();
+	$lines[]   = '# ' . get_bloginfo( 'name' );
+	$lines[]   = '';
+	$lines[]   = '> ' . ( '' !== $site_desc ? $site_desc : get_bloginfo( 'name' ) . '，持续更新' );
+	$lines[]   = '';
+	$lines[]   = '## 核心栏目';
+	$cats      = sqseo_get_all_category_terms( true, (array) $o['excluded_cats'] );
 	foreach ( $cats as $cat ) {
-		$lines[] = '- [' . $cat->name . '](' . get_category_link( $cat ) . '): ' . $cat->name . '分类下的内容列表';
+		$cu = sqseo_get_term_url( $cat );
+		if ( '' !== $cu ) {
+			$lines[] = '- [' . $cat->name . '](' . $cu . '): ' . $cat->name . '分类下的内容列表';
+		}
 	}
 	$lines[] = '';
 	$lines[] = '## 说明';
@@ -1128,19 +1516,20 @@ function sqseo_llms_text() {
 	return implode( "\n", $lines ) . "\n";
 }
 
-/** llms-full.txt：全站文章标题+链接+摘要版（供 AI 一次读完全站） */
+/** llms-full.txt：全站内容标题+链接+摘要版（供 AI 一次读完全站，支持 CPT） */
 function sqseo_llms_full_text() {
 	$o    = sqseo_opts();
 	$opts = array(
-		'post_type'        => 'post',
+		'post_type'        => sqseo_public_post_types(),
 		'post_status'      => 'publish',
 		'numberposts'      => 1000, // 上限防超大
 		'orderby'          => 'modified',
 		'order'            => 'DESC',
 		'suppress_filters' => true,
 	);
-	if ( ! empty( $o['excluded_cats'] ) ) {
-		$opts['category__not_in'] = (array) $o['excluded_cats'];
+	$ex_tq = sqseo_excluded_tax_query( $o['excluded_cats'] );
+	if ( ! empty( $ex_tq ) ) {
+		$opts['tax_query'] = $ex_tq;
 	}
 	$posts = get_posts( $opts );
 
@@ -1154,22 +1543,7 @@ function sqseo_llms_full_text() {
 		$lines[] = '## ' . get_the_title( $p );
 		$lines[] = '- 链接: ' . get_permalink( $p );
 		$lines[] = '- 发布: ' . get_the_date( 'Y-m-d', $p );
-		// 优先使用文章的「AI 摘要（要点速览）」，没有则回退到普通摘要
-		$tldr = trim( (string) get_post_meta( $p->ID, '_sqseo_tldr', true ) );
-		$excerpt = '';
-		if ( '' !== $tldr ) {
-			$excerpt = str_replace( array( "\r\n", "\n" ), '；', $tldr );
-		} else {
-			$excerpt = wp_strip_all_tags( get_the_excerpt( $p ) );
-			$excerpt = html_entity_decode( $excerpt, ENT_QUOTES, 'UTF-8' );
-			$excerpt = str_replace( array( '[…]', '[...]' ), '', $excerpt );
-			$excerpt = trim( $excerpt );
-			if ( function_exists( 'mb_substr' ) && mb_strlen( $excerpt, 'UTF-8' ) > 160 ) {
-				$excerpt = mb_substr( $excerpt, 0, 160, 'UTF-8' ) . '…';
-			} elseif ( strlen( $excerpt ) > 320 ) {
-				$excerpt = function_exists( 'mb_strcut' ) ? mb_strcut( $excerpt, 0, 320, 'UTF-8' ) . '…' : substr( $excerpt, 0, 320 ) . '…';
-			}
-		}
+		$excerpt = sqseo_get_post_description( $p->ID, 160, true );
 		if ( '' !== $excerpt ) {
 			$lines[] = '- 摘要: ' . $excerpt;
 		}
@@ -1189,27 +1563,30 @@ function sqseo_sitemap_xml() {
 		'lastmod' => $home_lastmod ? gmdate( 'c', strtotime( $home_lastmod ) ) : '',
 	);
 
-	// 分类（有内容的；排除用户勾选的分类）
+	// 分类 + 自定义层级分类（有内容的；排除用户勾选的分类）
 	$o    = sqseo_opts();
-	$cats = get_categories( array(
-		'hide_empty' => true,
-		'number'     => 500,
-		'exclude'    => (array) $o['excluded_cats'],
-	) );
+	$cats = sqseo_get_all_category_terms( true, (array) $o['excluded_cats'] );
 	foreach ( $cats as $cat ) {
-		$urls[] = array( 'loc' => get_category_link( $cat ), 'lastmod' => '' );
+		$cu = sqseo_get_term_url( $cat );
+		if ( '' !== $cu ) {
+			$urls[] = array( 'loc' => $cu, 'lastmod' => '' );
+		}
 	}
 
-	// 文章（含修改时间，按修改时间倒序；排除被排除分类下的文章）
-	$posts = get_posts( array(
-		'post_type'        => 'post',
+	// 文章 + 全部公开自定义文章类型（含修改时间，按修改时间倒序；排除被排除分类下的内容）
+	$post_args = array(
+		'post_type'        => sqseo_public_post_types(),
 		'post_status'      => 'publish',
 		'numberposts'      => 5000,
 		'orderby'          => 'modified',
 		'order'            => 'DESC',
 		'suppress_filters' => true,
-		'category__not_in' => (array) $o['excluded_cats'],
-	) );
+	);
+	$ex_tq = sqseo_excluded_tax_query( $o['excluded_cats'] );
+	if ( ! empty( $ex_tq ) ) {
+		$post_args['tax_query'] = $ex_tq;
+	}
+	$posts = get_posts( $post_args );
 	foreach ( $posts as $p ) {
 		$urls[] = array( 'loc' => get_permalink( $p ), 'lastmod' => get_post_modified_time( 'c', true, $p ) );
 	}
@@ -1235,7 +1612,7 @@ function sqseo_sitemap_xml() {
 add_filter( 'the_content', 'sqseo_img_alt', 20 );
 function sqseo_img_alt( $content ) {
 	$o = sqseo_opts();
-	if ( ! $o['alt_enable'] || ! is_singular( 'post' ) || is_feed() || empty( $content ) ) {
+	if ( ! $o['alt_enable'] || ! is_singular( sqseo_public_post_types() ) || is_feed() || empty( $content ) ) {
 		return $content;
 	}
 	$title = get_the_title();
@@ -1256,7 +1633,7 @@ function sqseo_img_alt( $content ) {
 
 add_action( 'transition_post_status', 'sqseo_on_post_publish', 10, 3 );
 function sqseo_on_post_publish( $new_status, $old_status, $post ) {
-	if ( 'publish' !== $new_status || 'post' !== $post->post_type ) {
+	if ( 'publish' !== $new_status || ! in_array( $post->post_type, sqseo_public_post_types(), true ) ) {
 		return;
 	}
 	// 避免自动保存/修订触发
@@ -1427,7 +1804,7 @@ function sqseo_do_shenma_push( $post_id ) {
 /** 文章编辑页显示最近一次推送结果 */
 add_action( 'post_submitbox_misc_actions', 'sqseo_push_result_box' );
 function sqseo_push_result_box( $post ) {
-	if ( 'post' !== $post->post_type ) {
+	if ( ! in_array( $post->post_type, sqseo_public_post_types(), true ) ) {
 		return;
 	}
 	$result = get_post_meta( $post->ID, '_sqseo_push_result', true );
@@ -1450,7 +1827,7 @@ function sqseo_manual_push_handler() {
 	check_admin_referer( 'sqseo_manual_push' );
 
 	$post_id = isset( $_GET['post'] ) ? absint( $_GET['post'] ) : 0;
-	if ( $post_id && 'post' === get_post_type( $post_id ) ) {
+	if ( $post_id && in_array( get_post_type( $post_id ), sqseo_public_post_types(), true ) ) {
 		sqseo_do_baidu_push( $post_id );
 		sqseo_do_shenma_push( $post_id );
 	}
@@ -1468,9 +1845,9 @@ function sqseo_push_log_page() {
 	$pushed  = ! empty( $_GET['sqseo_pushed'] );
 	$innow   = get_option( 'sqseo_indexnow_last', '' );
 
-	// 最近 50 篇有推送记录的文章
+	// 最近 50 篇有推送记录的内容
 	$q = new WP_Query( array(
-		'post_type'      => 'post',
+		'post_type'      => sqseo_public_post_types(),
 		'posts_per_page' => 50,
 		'orderby'        => 'meta_value_num',
 		'meta_key'       => '_sqseo_push_time',
@@ -2115,21 +2492,29 @@ function sqseo_html_sitemap_shortcode( $atts ) {
 		$out .= '</ul>';
 	}
 
-	// 分类 + 各分类下文章
-	$cats = get_categories( array( 'hide_empty' => true, 'exclude' => $excluded ) );
+	// 分类 + 自定义层级分类下内容
+	$cats = sqseo_get_all_category_terms( true, $excluded );
 	foreach ( (array) $cats as $cat ) {
 		$posts = get_posts( array(
-			'category'    => $cat->term_id,
-			'numberposts' => 200,
-			'post_status' => 'publish',
-			'orderby'     => 'date',
-			'order'       => 'DESC',
+			'post_type'     => sqseo_public_post_types(),
+			'tax_query'     => array(
+				array(
+					'taxonomy' => $cat->taxonomy,
+					'field'    => 'term_id',
+					'terms'    => array( (int) $cat->term_id ),
+				),
+			),
+			'numberposts'   => 200,
+			'post_status'   => 'publish',
+			'orderby'       => 'date',
+			'order'         => 'DESC',
 			'no_found_rows' => true,
 		) );
 		if ( empty( $posts ) ) {
 			continue;
 		}
-		$out .= '<h2><a href="' . esc_url( get_category_link( $cat ) ) . '">' . esc_html( $cat->name ) . '</a></h2><ul>';
+		$cu = sqseo_get_term_url( $cat );
+		$out .= '<h2><a href="' . esc_url( $cu ) . '">' . esc_html( $cat->name ) . '</a></h2><ul>';
 		foreach ( $posts as $p ) {
 			$out .= '<li><a href="' . esc_url( get_permalink( $p ) ) . '">' . esc_html( get_the_title( $p ) ) . '</a></li>';
 		}
@@ -2176,8 +2561,8 @@ function sqseo_page_htmlmap() {
 					} else {
 						$names = array();
 						foreach ( $ex as $id ) {
-							$c = get_category( $id );
-							if ( $c && ! is_wp_error( $c ) ) {
+							$c = get_term( $id );
+							if ( $c instanceof WP_Term ) {
 								$names[] = $c->name;
 							}
 						}
@@ -2197,7 +2582,7 @@ function sqseo_page_htmlmap() {
 add_filter( 'the_content', 'sqseo_tldr_block', 5 );
 function sqseo_tldr_block( $content ) {
 	$o = sqseo_opts();
-	if ( empty( $o['tldr_enable'] ) || is_feed() || is_admin() || ! is_singular( 'post' ) || ! in_the_loop() || ! is_main_query() ) {
+	if ( empty( $o['tldr_enable'] ) || is_feed() || is_admin() || ! is_singular( sqseo_public_post_types() ) || ! in_the_loop() || ! is_main_query() ) {
 		return $content;
 	}
 	$tldr = trim( (string) get_post_meta( get_the_ID(), '_sqseo_tldr', true ) );
@@ -2230,7 +2615,9 @@ function sqseo_tldr_block( $content ) {
 
 add_action( 'add_meta_boxes', 'sqseo_add_metabox' );
 function sqseo_add_metabox() {
-	add_meta_box( 'sqseo_post_box', 'SQ SEO', 'sqseo_metabox_html', 'post', 'normal', 'high' );
+	foreach ( sqseo_public_post_types() as $pt ) {
+		add_meta_box( 'sqseo_post_box', 'SQ SEO', 'sqseo_metabox_html', $pt, 'normal', 'high' );
+	}
 }
 
 function sqseo_metabox_html( $post ) {
@@ -2263,8 +2650,11 @@ function sqseo_metabox_html( $post ) {
 	<?php
 }
 
-add_action( 'save_post_post', 'sqseo_save_metabox', 10, 2 );
+add_action( 'save_post', 'sqseo_save_metabox', 10, 2 );
 function sqseo_save_metabox( $post_id, $post ) {
+	if ( ! $post || ! in_array( $post->post_type, sqseo_public_post_types(), true ) ) {
+		return;
+	}
 	if ( ! isset( $_POST['sqseo_metabox_nonce'] ) || ! wp_verify_nonce( sanitize_key( $_POST['sqseo_metabox_nonce'] ), 'sqseo_metabox_save' ) ) {
 		return;
 	}
@@ -2294,10 +2684,27 @@ function sqseo_save_metabox( $post_id, $post ) {
 }
 
 /* =========================================================
- * 十一、薄页 noindex
+ * 十一、薄页 noindex（优先接入 WP 5.7+ wp_robots，避免重复 meta robots）
  * ======================================================= */
 
-add_action( 'wp_head', 'sqseo_noindex_thin', 1 );
+if ( function_exists( 'wp_robots' ) ) {
+	add_filter( 'wp_robots', 'sqseo_filter_wp_robots_thin', 15 );
+} else {
+	add_action( 'wp_head', 'sqseo_noindex_thin', 1 );
+}
+
+function sqseo_filter_wp_robots_thin( $robots ) {
+	$o = sqseo_opts();
+	if ( ! $o['noindex_thin'] ) {
+		return $robots;
+	}
+	if ( is_tag() || is_author() || is_search() || is_date() ) {
+		$robots['noindex'] = true;
+		$robots['follow']  = true;
+	}
+	return $robots;
+}
+
 function sqseo_noindex_thin() {
 	$o = sqseo_opts();
 	if ( ! $o['noindex_thin'] ) {
@@ -2344,7 +2751,7 @@ function sqseo_parse_faq( $raw ) {
 /** 文章末尾渲染可见的 FAQ 区块（手风琴样式；details 内容在 DOM 中始终可见，符合 Google FAQ 指南） */
 add_filter( 'the_content', 'sqseo_faq_block', 25 );
 function sqseo_faq_block( $content ) {
-	if ( ! is_singular( 'post' ) || is_feed() || in_the_loop() === false ) {
+	if ( ! is_singular( sqseo_public_post_types() ) || is_feed() || in_the_loop() === false ) {
 		return $content;
 	}
 	$items = sqseo_parse_faq( get_post_meta( get_the_ID(), '_sqseo_faq', true ) );
@@ -2609,12 +3016,13 @@ function sqseo_scan_links_handler() {
 		@set_time_limit( 300 );
 	}
 
-	// 1. 取最近 60 篇已发布文章，提取正文里的所有链接（同一链接最多记 5 篇出处）
+	// 1. 取最近 60 篇已发布内容，提取正文里的所有链接（同一链接最多记 5 篇出处）
 	$posts = get_posts( array(
-		'numberposts'  => 60,
-		'post_status'  => 'publish',
-		'orderby'      => 'modified',
-		'order'        => 'DESC',
+		'post_type'     => sqseo_public_post_types(),
+		'numberposts'   => 60,
+		'post_status'   => 'publish',
+		'orderby'       => 'modified',
+		'order'         => 'DESC',
 		'no_found_rows' => true,
 	) );
 	$map = array();
@@ -2707,7 +3115,7 @@ function sqseo_page_content_check() {
 		$months = max( 1, min( 60, (int) $o['fresh_months'] ) );
 		$cutoff = gmdate( 'Y-m-d H:i:s', strtotime( '-' . $months . ' months' ) );
 		$stale  = new WP_Query( array(
-			'post_type'      => 'post',
+			'post_type'      => sqseo_public_post_types(),
 			'post_status'    => 'publish',
 			'posts_per_page' => 50,
 			'orderby'        => 'modified',
@@ -2732,8 +3140,8 @@ function sqseo_page_content_check() {
 					<tr>
 						<td><a href="<?php echo esc_url( (string) get_edit_post_link( $sp->ID ) ); ?>"><?php echo esc_html( get_the_title( $sp ) ); ?></a></td>
 						<td><?php
-							$cats = get_the_category( $sp->ID );
-							echo esc_html( $cats ? implode( '、', wp_list_pluck( $cats, 'name' ) ) : '—' );
+							$pt_term = sqseo_get_primary_term( $sp->ID );
+							echo esc_html( $pt_term ? $pt_term->name : '—' );
 						?></td>
 						<td class="sqseo-mono"><?php echo esc_html( get_the_modified_date( 'Y-m-d', $sp ) ); ?></td>
 						<td><a class="button button-small" href="<?php echo esc_url( (string) get_edit_post_link( $sp->ID ) ); ?>">去更新</a></td>
@@ -2942,16 +3350,22 @@ function sqseo_page_backup() {
 }
 
 /* =========================================================
- * 十六、文章列表 SEO 状态列
+ * 十六、文章与自定义内容列表 SEO 状态列
  * ======================================================= */
 
-add_filter( 'manage_post_posts_columns', 'sqseo_posts_column' );
+add_action( 'admin_init', 'sqseo_register_admin_columns' );
+function sqseo_register_admin_columns() {
+	foreach ( sqseo_public_post_types() as $pt ) {
+		add_filter( 'manage_' . $pt . '_posts_columns', 'sqseo_posts_column' );
+		add_action( 'manage_' . $pt . '_posts_custom_column', 'sqseo_posts_column_content', 10, 2 );
+	}
+}
+
 function sqseo_posts_column( $cols ) {
 	$cols['sqseo_check'] = 'SEO';
 	return $cols;
 }
 
-add_action( 'manage_post_posts_custom_column', 'sqseo_posts_column_content', 10, 2 );
 function sqseo_posts_column_content( $col, $post_id ) {
 	if ( 'sqseo_check' !== $col ) {
 		return;
